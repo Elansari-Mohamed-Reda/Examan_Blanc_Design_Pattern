@@ -476,5 +476,372 @@
   </div>
 </section>
 
-</body>
+<!-- ============================= CODE 1 ============================= -->
+<section class="section">
+  <h2>7. Implémentation — extraits significatifs (1/2)</h2>
+
+  <h3>7.1 Strategy — contrat et fonction Sigmoïde</h3>
+  <div class="code">public interface ActivationFunction {
+    double apply(double input);
+    String name();
+
+    default boolean isVectorBased() { return false; }
+
+    default double[] apply(double[] inputs) {
+        double[] result = new double[inputs.length];
+        for (int i = 0; i &lt; inputs.length; i++) {
+            result[i] = apply(inputs[i]);
+        }
+        return result;
+    }
+}
+
+public class SigmoidActivation implements ActivationFunction {
+    @Override
+    public double apply(double input) {
+        return 1.0 / (1.0 + Math.exp(-input));
+    }
+
+    @Override
+    public String name() { return "Sigmoid"; }
+}</div>
+
+  <h3>7.2 State — contrat et état Construction</h3>
+  <div class="code">public interface NeuralNetworkState {
+    NetworkStateType type();
+    double[] predict(NeuralNetwork network, double[] input);
+    void train(NeuralNetwork network);
+    void fit(NeuralNetwork network);
+}
+
+public class ConstructionState implements NeuralNetworkState {
+    @Override
+    public double[] predict(NeuralNetwork network, double[] input) {
+        throw new IllegalStateException(
+            "Le reseau est en construction : appelez train() ou fit() avant de predire");
+    }
+
+    @Override
+    public void train(NeuralNetwork network) {
+        network.transitionTo(new TrainingState(), "Debut de l'entrainement");
+        network.runTraining();
+        network.transitionTo(new TrainedState(), "Entrainement termine");
+    }
+
+    @Override
+    public void fit(NeuralNetwork network) {
+        network.transitionTo(new TrainingState(), "fit() : passage en execution");
+        network.runTraining();
+        network.transitionTo(new TrainedState(), "fit() : le reseau est pret");
+    }
+}</div>
+
+  <p class="small muted">
+    Le contexte <code>NeuralNetwork</code> expose <code>train()</code>, <code>fit()</code> et
+    <code>predict()</code> en déléguant systématiquement à l'état courant. La méthode
+    <code>transitionTo()</code> publie un événement aux observateurs.
+  </p>
+</section>
+
+<!-- ============================= CODE 2 ============================= -->
+<section class="section">
+  <h2>8. Implémentation — extraits significatifs (2/2)</h2>
+
+  <h3>8.1 Observer — tableau de bord</h3>
+  <div class="code">public interface NetworkObserver {
+    void onNetworkEvent(NetworkEvent event);
+}
+
+public class Dashboard implements NetworkObserver {
+    private final Map&lt;NetworkStateType, Integer&gt; transitionCounts
+            = new EnumMap&lt;&gt;(NetworkStateType.class);
+
+    @Override
+    public void onNetworkEvent(NetworkEvent event) {
+        history.add(event);
+        transitionCounts.merge(event.state(), 1, Integer::sum);
+        System.out.printf("[Dashboard] %s | etat=%-12s | %s%n",
+                event.networkName(), event.state(), event.message());
+    }
+}</div>
+
+  <h3>8.2 Decorator — couche décorée et dropout</h3>
+  <div class="code">public abstract class LayerDecorator implements Layer {
+    protected final Layer delegate;
+
+    @Override
+    public double[] forward(double[] inputs) {
+        return delegate.forward(inputs);
+    }
+    // connectTo, neuronCount, type, description, getNeurons délèguent aussi
+}
+
+public class DropoutDecorator extends LayerDecorator {
+    private final double rate;
+    private final Random random;
+
+    @Override
+    public double[] forward(double[] inputs) {
+        double[] outputs = super.forward(inputs);
+        for (int i = 0; i &lt; outputs.length; i++) {
+            if (random.nextDouble() &lt; rate) outputs[i] = 0.0;
+            else outputs[i] *= 1.0 / (1.0 - rate);
+        }
+        propagateToNeurons(outputs);
+        return outputs;
+    }
+}</div>
+
+  <h3>8.3 Adapter — adaptation legacy</h3>
+  <div class="code">public class LegacyActivationAdapter implements ActivationFunction {
+    private final LegacySquashingFunction legacyFunction;
+
+    @Override
+    public double apply(double input) {
+        return legacyFunction.squash(input);
+    }
+
+    @Override
+    public String name() {
+        return "Adapter[" + legacyFunction.getLabel() + "]";
+    }
+}</div>
+
+  <h3>8.4 Aspects AOP — tissage à la compilation</h3>
+  <p>
+    Les deux aspects sont tissés par <span class="tag">aspectj-maven-plugin</span> au moment de la
+    compilation : aucun proxy dynamique, aucune dépendance Spring, aucun changement dans le code
+    métier. Les tests JUnit s'exécutent donc avec le tissage réellement appliqué.
+  </p>
+  <div class="code">@Aspect
+public class LoggingAspect {
+    @Around("execution(* ma.enset.nn..*.*(..)) &amp;&amp; !within(ma.enset.nn.aspect..*) "
+            + "&amp;&amp; !within(ma.enset.nn..*Test*)")
+    public Object logMethodCall(ProceedingJoinPoint joinPoint) throws Throwable {
+        long start = System.nanoTime();
+        Object result = joinPoint.proceed();
+        long durationMs = (System.nanoTime() - start) / 1_000_000;
+        LOGGER.info(String.format("%s | args=%s | result=%s | %d ms",
+                joinPoint.getSignature().toShortString(), format(joinPoint.getArgs()),
+                format(new Object[]{result}), durationMs));
+        return result;
+    }
+}
+
+@Aspect
+public class SecurityAspect {
+    @Around("execution(@ma.enset.nn.aspect.Secured * ma.enset.nn..*(..)) "
+            + "&amp;&amp; @annotation(secured)")
+    public Object checkAccess(ProceedingJoinPoint joinPoint, Secured secured) throws Throwable {
+        if (!SecurityContext.hasRole(secured.value())) {
+            throw new SecurityException("Acces refuse : role requis " + secured.value());
+        }
+        return joinPoint.proceed();
+    }
+}</div>
+
+  <p class="small muted">Déclaration de l'annotation et utilisation sur l'API du réseau :</p>
+  <div class="code">@Retention(RetentionPolicy.RUNTIME)
+@Target({ElementType.METHOD, ElementType.TYPE})
+public @interface Secured {
+    String value() default "DATA_SCIENTIST";
+}
+
+public class NeuralNetwork {
+    @Secured(SecurityContext.DATA_SCIENTIST_ROLE)
+    public void train() { state.train(this); }
+
+    @Secured(SecurityContext.DATA_SCIENTIST_ROLE)
+    public double[] predict(double[] input) {
+        return state.predict(this, input);
+    }
+}</div>
+</section>
+
+<!-- ============================= TESTS TABLE ============================= -->
+<section class="section">
+  <h2>9. Tests unitaires — stratégie et résultats</h2>
+  <p>
+    La stratégie de test suit les exigences : chaque pattern possède ses tests dédiés, complétés par
+    des tests du modèle (validation des poids, architecture, connexions) et des tests AOP (tissage,
+    refus d'accès, journalisation). Les tests sont exécutés par Maven Surefire avec les aspects
+    tissés à la compilation.
+  </p>
+
+  <div class="stats">
+    <div class="stat"><div class="label">Tests</div><div class="value">43</div></div>
+    <div class="stat"><div class="label">Classes</div><div class="value">10</div></div>
+    <div class="stat"><div class="label">Échecs / erreurs</div><div class="value">0</div></div>
+    <div class="stat"><div class="label">Durée</div><div class="value">1.12s</div></div>
+  </div>
+
+  <table>
+    <thead><tr><th>Classe de test</th><th>Tests</th><th>Échecs</th><th>Erreurs</th><th>Durée</th><th>Statut</th></tr></thead>
+    <tbody>
+      <tr><td>ActivationFunctionTest</td><td class='num'>5</td><td class='num'>0</td><td class='num'>0</td><td class='num'>0.095 s</td><td><span class='ok'>OK</span></td></tr>
+      <tr><td>AdapterTest</td><td class='num'>3</td><td class='num'>0</td><td class='num'>0</td><td class='num'>0.140 s</td><td><span class='ok'>OK</span></td></tr>
+      <tr><td>AopTest</td><td class='num'>4</td><td class='num'>0</td><td class='num'>0</td><td class='num'>0.142 s</td><td><span class='ok'>OK</span></td></tr>
+      <tr><td>BuilderTest</td><td class='num'>5</td><td class='num'>0</td><td class='num'>0</td><td class='num'>0.117 s</td><td><span class='ok'>OK</span></td></tr>
+      <tr><td>CoreModelTest</td><td class='num'>5</td><td class='num'>0</td><td class='num'>0</td><td class='num'>0.035 s</td><td><span class='ok'>OK</span></td></tr>
+      <tr><td>DecoratorTest</td><td class='num'>5</td><td class='num'>0</td><td class='num'>0</td><td class='num'>0.109 s</td><td><span class='ok'>OK</span></td></tr>
+      <tr><td>FactoryTest</td><td class='num'>4</td><td class='num'>0</td><td class='num'>0</td><td class='num'>0.022 s</td><td><span class='ok'>OK</span></td></tr>
+      <tr><td>NetworkConfigTest</td><td class='num'>3</td><td class='num'>0</td><td class='num'>0</td><td class='num'>0.006 s</td><td><span class='ok'>OK</span></td></tr>
+      <tr><td>NeuralNetworkStateTest</td><td class='num'>6</td><td class='num'>0</td><td class='num'>0</td><td class='num'>0.415 s</td><td><span class='ok'>OK</span></td></tr>
+      <tr><td>ObserverTest</td><td class='num'>3</td><td class='num'>0</td><td class='num'>0</td><td class='num'>0.042 s</td><td><span class='ok'>OK</span></td></tr>
+    </tbody>
+  </table>
+
+  <div class="two-col">
+    <div class="card">
+      <h4>Ce qui est vérifié</h4>
+      <ul style="margin-bottom:0;">
+        <li>Strategy : bornes et symétrie de Sigmoid, ReLU, Tanh, distribution Softmax.</li>
+        <li>Adapter : formule legacy, nom d'adaptateur, usage dans un réseau.</li>
+        <li>State : état initial, refus de predict, transitions, ré-entraînement.</li>
+        <li>Observer : notifications, comptage, retrait d'un observateur.</li>
+        <li>Decorator : taux invalides, dropout total, moyenne/variance BatchNorm, composition.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h4>Et aussi</h4>
+      <ul style="margin-bottom:0;">
+        <li>Factory : création des fonctions et des couches, cas inconnus.</li>
+        <li>Builder : architecture, observateurs, epochs, déterminisme de la graine.</li>
+        <li>Singleton : instance unique, validation, réinitialisation.</li>
+        <li>AOP : journalisation des appels, refus GUEST, autorisation ADMIN.</li>
+        <li>Domaine : poids W ∈ [0,1], tailles d'entrée, connexion complète.</li>
+      </ul>
+    </div>
+  </div>
+
+  <p class="small muted">
+    Commande : <span class="accent">mvn clean test</span> — rapport détaillé dans
+    <code>target/surefire-reports</code>.
+  </p>
+</section>
+
+<!-- ============================= TESTS SCREENSHOT ============================= -->
+<section class="section">
+  <h2>9 bis. Tests unitaires — capture d'exécution</h2>
+  <p>
+    La capture ci-dessous présente la synthèse des rapports Surefire de la dernière exécution :
+    tableau par classe de test et détail des 43 tests.
+  </p>
+  <div class="figure">
+    <img src="screenshots/tests.png" alt="Capture des résultats des tests" class="wide">
+    <div class="caption">Résultats JUnit 5 — 43 tests, 0 échec.</div>
+  </div>
+</section>
+
+<!-- ============================= DEMO ============================= -->
+<section class="section">
+  <h2>10. Démonstration — exécution du réseau</h2>
+  <p>
+    La démonstration construit un réseau 3-5-2 via le Builder, avec une couche cachée décorée
+    (BatchNorm + Dropout) et un tableau de bord observateur. Elle illustre successivement :
+    l'architecture, le refus de <code>predict()</code> en Construction, le refus d'accès pour le rôle
+    GUEST, l'entraînement via <code>fit()</code>, puis une prédiction Softmax valide.
+  </p>
+  <div class="figure">
+    <img src="screenshots/demo.png" alt="Capture de l'exécution de la démonstration">
+    <div class="caption">Exécution réelle : <span class="accent">mvn exec:java</span> .</div>
+  </div>
+  <div class="note" style="margin-bottom:0;">
+    <strong>Lecture des résultats.</strong> Le tableau de bord reçoit deux notifications
+    (TRAINING puis TRAINED). La prédiction retourne deux probabilités dont la somme vaut 1
+    (Softmax). L'accès GUEST est bloqué avant toute modification de l'état : le réseau reste en
+    Construction, ce qui prouve que l'aspect de sécurité s'exécute avant le corps de la méthode.
+  </div>
+</section>
+
+<!-- ============================= LOG AOP ============================= -->
+<section class="section">
+  <h2>10 bis. Journalisation et sécurisation — preuve d'exécution</h2>
+  <p>
+    Chaque appel de méthode du domaine est tracé par <code>LoggingAspect</code>. L'extrait ci-dessous
+    provient du fichier <code>logs/neural-network.log</code> généré pendant la démonstration : on y
+    retrouve les méthodes du Builder, du réseau, des états et des décorateurs, avec arguments,
+    résultats et durées.
+  </p>
+  <div class="figure">
+    <img src="screenshots/log.png" alt="Extrait du journal AOP">
+    <div class="caption">Extrait de logs/neural-network.log — journalisation AspectJ .</div>
+  </div>
+  <div class="card security" style="margin-bottom:0;">
+    <h4>Refus d'accès journalisé</h4>
+    <p style="margin:0;">
+      Le <code>SecurityAspect</code> journalise également les tentatives refusées
+      (<code>[SECURITE] Acces refuse a NeuralNetwork.train() : role requis 'DATA_SCIENTIST', role
+      courant 'GUEST'</code>) avant de lever une <code>SecurityException</code>. La sécurité est donc
+      à la fois appliquée et auditée, sans une ligne de code dans le domaine.
+    </p>
+  </div>
+</section>
+
+<!-- ============================= CONCLUSION ============================= -->
+<section class="section">
+  <h2>11. Améliorations et conclusion</h2>
+
+  <h3>11.1 Améliorations apportées</h3>
+  <div class="two-col">
+    <div class="card improve">
+      <h4>Factory</h4>
+      <p style="margin:0;">
+        <code>ActivationFactory</code> et <code>LayerFactory</code> centralisent la création,
+        simplifient les tests et réduisent le couplage aux classes concrètes.
+      </p>
+    </div>
+    <div class="card improve">
+      <h4>Builder</h4>
+      <p style="margin:0;">
+        Construction fluide, validation de l'architecture, injection des observateurs et graine
+        déterministe pour des tests reproductibles.
+      </p>
+    </div>
+  </div>
+  <div class="card improve">
+    <h4>Singleton</h4>
+    <p style="margin:0;">
+      <code>NetworkConfig</code> fournit une configuration unique (epochs, learning rate, seed) avec
+      validation des valeurs ; l'initialisation statique garantit la thread-safety.
+    </p>
+  </div>
+
+  <h3>11.2 Bilan par exigence</h3>
+  <table>
+    <thead><tr><th>Exigence</th><th>Pattern</th><th>Validation</th></tr></thead>
+    <tbody>
+      <tr><td>a — fonctions interchangeables</td><td>Strategy</td><td><span class="ok">Tests dédiés + diagramme</span></td></tr>
+      <tr><td>b — ancienne fonction adaptée</td><td>Adapter</td><td><span class="ok">LegacyArcTan testée et utilisée</span></td></tr>
+      <tr><td>c — états du réseau</td><td>State</td><td><span class="ok">Transitions et refus de predict testés</span></td></tr>
+      <tr><td>d — notification</td><td>Observer</td><td><span class="ok">Dashboard notifié (2 événements)</span></td></tr>
+      <tr><td>e — couches dynamiques</td><td>Decorator</td><td><span class="ok">Dropout + BatchNorm composés</span></td></tr>
+      <tr><td>f — journalisation</td><td>Aspect</td><td><span class="ok">logs/neural-network.log généré</span></td></tr>
+      <tr><td>g — sécurité</td><td>Aspect</td><td><span class="ok">GUEST refusé, ADMIN autorisé</span></td></tr>
+    </tbody>
+  </table>
+
+  <h3>11.3 Conclusion</h3>
+  <p>
+    Le modèle livré couvre l'ensemble des exigences de l'énoncé. Les patterns structurent
+    naturellement le domaine : Strategy pour les fonctions d'activation, Adapter pour la
+    compatibilité legacy, State pour le cycle de vie du réseau, Observer pour le tableau de bord,
+    Decorator pour enrichir les couches, et AOP pour les préoccupations transverses. Les
+    améliorations Factory, Builder et Singleton rendent la construction plus sûre et le code plus
+    lisible.
+  </p>
+  <p>
+    L'implémentation est vérifiée par 43 tests unitaires sans échec, avec les aspects
+    tissés à la compilation. Le dépôt GitHub contient l'historique complet des commits et le rapport
+    PDF ; les captures présentées dans ce document sont issues de l'exécution réelle de la
+    démonstration et des tests.
+  </p>
+
+  <div class="note" style="margin-bottom:0;">
+    <strong>Piste d'évolution.</strong> Pour un usage industriel, on pourrait séparer
+    l'entraînement réel (rétropropagation) de la simulation actuelle, persister les poids et
+    paramètres (DAO/Repository), et ajouter un second tableau de bord web. Aucun de ces ajouts ne
+    remet en cause l'architecture : le découplage par interfaces le permet.
+  </div>
+</section></body>
 </html>
